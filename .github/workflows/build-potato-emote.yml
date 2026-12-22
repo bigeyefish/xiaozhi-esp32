@@ -43,10 +43,8 @@ jobs:
           CONFIG_SR_MN_CN_MULTINET7_QUANT=y
           EOF
           idf.py -DSDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.defaults.esp32s3;sdkconfig.potato" set-target esp32s3
-          echo "=== VERIFY RESOLVED SDKCONFIG ==="
-          grep -E "CONFIG_BOARD_TYPE_LICHUANG_DEV_S3|CONFIG_USE_EMOTE_MESSAGE_STYLE|CONFIG_FLASH_EXPRESSION_ASSETS|CONFIG_USE_DEVICE_AEC|CONFIG_OTA_URL|CONFIG_USE_CUSTOM_WAKE_WORD|CONFIG_CUSTOM_WAKE_WORD|CONFIG_SR_MN_CN|CONFIG_LANGUAGE_ZH_CN" sdkconfig || true
           idf.py build
-          idf.py merge-bin -o build/merged-binary.bin
+          idf.py merge-bin -o merged-binary.bin
           ls -lh build/merged-binary.bin
 
       - name: Upload merged-binary.bin
