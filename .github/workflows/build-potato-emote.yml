@@ -1,0 +1,57 @@
+name: Build Potato Emote (lichuang-dev)
+
+on:
+  push:
+    branches:
+      - potato-emote
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build lichuang-dev EmoteDisplay + Custom Wake Word
+    runs-on: ubuntu-latest
+    container:
+      image: espressif/idf:release-v6.1
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Configure and Build
+        shell: bash
+        run: |
+          source "$IDF_PATH/export.sh"
+          cat > sdkconfig.potato <<'EOF'
+          CONFIG_BOARD_TYPE_LICHUANG_DEV_S3=y
+          CONFIG_LANGUAGE_ZH_CN=y
+          CONFIG_USE_DEVICE_AEC=y
+          CONFIG_USE_EMOTE_MESSAGE_STYLE=y
+          CONFIG_MMAP_FILE_NAME_LENGTH=32
+          CONFIG_FLASH_DEFAULT_ASSETS=n
+          CONFIG_FLASH_EXPRESSION_ASSETS=y
+          CONFIG_OTA_URL="http://192.168.15.16:8002/xiaozhi/ota/"
+          CONFIG_WAKE_WORD_DISABLED=n
+          CONFIG_USE_ESP_WAKE_WORD=n
+          CONFIG_USE_AFE_WAKE_WORD=n
+          CONFIG_USE_CUSTOM_WAKE_WORD=y
+          CONFIG_CUSTOM_WAKE_WORD="ni hao tu dou"
+          CONFIG_CUSTOM_WAKE_WORD_DISPLAY="你好土豆"
+          CONFIG_CUSTOM_WAKE_WORD_THRESHOLD=20
+          CONFIG_SR_MN_CN_NONE=n
+          CONFIG_SR_MN_CN_MULTINET7_QUANT=y
+          EOF
+          idf.py -DSDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.defaults.esp32s3;sdkconfig.potato" set-target esp32s3
+          echo "=== VERIFY RESOLVED SDKCONFIG ==="
+          grep -E "CONFIG_BOARD_TYPE_LICHUANG_DEV_S3|CONFIG_USE_EMOTE_MESSAGE_STYLE|CONFIG_FLASH_EXPRESSION_ASSETS|CONFIG_USE_DEVICE_AEC|CONFIG_OTA_URL|CONFIG_USE_CUSTOM_WAKE_WORD|CONFIG_CUSTOM_WAKE_WORD|CONFIG_SR_MN_CN|CONFIG_LANGUAGE_ZH_CN" sdkconfig || true
+          idf.py build
+          idf.py merge-bin -o build/merged-binary.bin
+          ls -lh build/merged-binary.bin
+
+      - name: Upload merged-binary.bin
+        uses: actions/upload-artifact@v4
+        with:
+          name: potato-lichuang-emote-merged
+          path: build/merged-binary.bin
+          if-no-files-found: error
