@@ -898,13 +898,12 @@ bool CompanionEventChannel::FetchWorkbenchSnapshot(WorkbenchSnapshot& out) const
     if (!http->Open("GET", url)) {
         return false;
     }
-    int status = http->GetStatusCode();
-    if (status != 200) {
-        http->Close();
-        return false;
-    }
+    auto status = http->GetStatusCode();
     std::string body = http->ReadAll();
     http->Close();
+    if (!status || *status != 200) {
+        return false;
+    }
 
     CJsonUniquePtr root(cJSON_Parse(body.c_str()));
     if (!root || !cJSON_IsObject(root.get())) {
