@@ -65,10 +65,23 @@ static bool OnFlushIoReady(const esp_lcd_panel_io_handle_t panel_io,
 // a live display from a wedged one.
 static std::atomic<uint32_t> s_flush_count{0};
 static std::atomic<int64_t> s_last_flush_us{0};
+static std::atomic<bool> s_external_render_active{false};
+
+void SetExternalRenderActive(bool active) {
+    s_external_render_active.store(active, std::memory_order_release);
+}
+
+bool IsExternalRenderActive() {
+    return s_external_render_active.load(std::memory_order_acquire);
+}
 
 // Flush callback for emote
 static void OnFlushCallback(int x_start, int y_start, int x_end, int y_end, const void* data,
                             emote_handle_t handle) {
+    if (s_external_render_active.load(std::memory_order_acquire)) {
+        emote_notify_flush_finished(handle);
+        return;
+    }
     esp_lcd_panel_handle_t panel = (esp_lcd_panel_handle_t)emote_get_user_data(handle);
 
     // Every exit from here must end in a flush-finished report, one way or the other.

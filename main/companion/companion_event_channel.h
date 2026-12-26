@@ -15,6 +15,17 @@
 #include <cJSON.h>
 #include <web_socket.h>
 
+struct WorkbenchSnapshot {
+    int active_jobs = 0;
+    int pending_approvals = 0;
+    std::string focus_label;
+    std::string focus_status;
+    int64_t epoch_ms = 0;
+    int tz_offset_min = 480;
+    int64_t fetched_uptime_ms = 0;
+    bool valid = false;
+};
+
 class CompanionEventChannel {
 public:
     CompanionEventChannel();
@@ -29,6 +40,8 @@ public:
     void OnDeviceStateChanged(bool busy);
     void OnPostureChanged(bool face_down);
     void OnTouchGesture(const char* gesture);
+    bool IsChannelOnline() const;
+    bool FetchWorkbenchSnapshot(WorkbenchSnapshot& out) const;
 
 private:
     static constexpr size_t kDedupCapacity = 8;

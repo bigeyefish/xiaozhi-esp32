@@ -14,6 +14,8 @@ namespace emote {
 // answer as a large number.
 uint32_t GetFlushCount();
 int64_t GetMicrosecondsSinceLastFlush();
+void SetExternalRenderActive(bool active);
+bool IsExternalRenderActive();
 
 class EmoteDisplay : public Display {
 public:

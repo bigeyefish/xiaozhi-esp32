@@ -127,6 +127,7 @@ public:
     bool ShowCompanionNotice(const std::string& text, const std::string& emotion);
     void OnPostureChanged(bool face_down);
     void OnTouchGesture(const char* gesture);
+    CompanionEventChannel* GetCompanionChannel() const { return companion_channel_.get(); }
     
     /**
      * Reset protocol resources (thread-safe)

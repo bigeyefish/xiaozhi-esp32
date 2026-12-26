@@ -857,3 +857,81 @@ void CompanionEventChannel::RecordReceiptLocked(const std::string& id, const std
         recent_receipts_.pop_front();
     }
 }
+
+bool CompanionEventChannel::IsChannelOnline() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return ready_received_ && network_connected_;
+}
+
+bool CompanionEventChannel::FetchWorkbenchSnapshot(WorkbenchSnapshot& out) const {
+    std::string server_url;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!network_connected_ || server_url_.empty()) {
+            return false;
+        }
+        server_url = server_url_;
+    }
+    std::string token = LoadToken();
+    if (token.empty()) {
+        return false;
+    }
+
+    auto network = Board::GetInstance().GetNetwork();
+    if (!network) {
+        return false;
+    }
+    auto http = network->CreateHttp(3);
+    if (!http) {
+        return false;
+    }
+    http->SetTimeout(3000);
+    std::string auth_header = "Bearer " + token;
+    http->SetHeader("Authorization", auth_header.c_str());
+
+    std::string url = server_url;
+    while (!url.empty() && url.back() == '/') {
+        url.pop_back();
+    }
+    url += "/companion/v1/workbench";
+
+    if (!http->Open("GET", url)) {
+        return false;
+    }
+    int status = http->GetStatusCode();
+    if (status != 200) {
+        http->Close();
+        return false;
+    }
+    std::string body = http->ReadAll();
+    http->Close();
+
+    CJsonUniquePtr root(cJSON_Parse(body.c_str()));
+    if (!root || !cJSON_IsObject(root.get())) {
+        return false;
+    }
+
+    WorkbenchSnapshot next;
+    const cJSON* active = cJSON_GetObjectItemCaseSensitive(root.get(), "active_jobs");
+    const cJSON* approvals = cJSON_GetObjectItemCaseSensitive(root.get(), "pending_approvals");
+    const cJSON* epoch = cJSON_GetObjectItemCaseSensitive(root.get(), "epoch_ms");
+    const cJSON* tz = cJSON_GetObjectItemCaseSensitive(root.get(), "tz_offset_min");
+    if (cJSON_IsNumber(active)) {
+        next.active_jobs = active->valueint;
+    }
+    if (cJSON_IsNumber(approvals)) {
+        next.pending_approvals = approvals->valueint;
+    }
+    next.focus_label = GetStringField(root.get(), "focus_label");
+    next.focus_status = GetStringField(root.get(), "focus_status");
+    if (cJSON_IsNumber(epoch)) {
+        next.epoch_ms = static_cast<int64_t>(epoch->valuedouble);
+    }
+    if (cJSON_IsNumber(tz)) {
+        next.tz_offset_min = tz->valueint;
+    }
+    next.fetched_uptime_ms = NowMs();
+    next.valid = true;
+    out = std::move(next);
+    return true;
+}

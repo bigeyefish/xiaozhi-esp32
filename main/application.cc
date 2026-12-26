@@ -1358,6 +1358,8 @@ void Application::OnTouchGesture(const char* gesture) {
             display->SetEmotion("happy");
         } else if (std::strcmp(gesture, "long_press") == 0) {
             display->SetEmotion("sleepy");
+        } else if (std::strcmp(gesture, "shake") == 0) {
+            display->SetEmotion("confused");
         } else if (std::strcmp(gesture, "tap") == 0) {
             display->SetEmotion("surprised");
         }

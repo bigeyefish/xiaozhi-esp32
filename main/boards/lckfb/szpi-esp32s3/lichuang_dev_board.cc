@@ -10,7 +10,9 @@
 #include "mcp_server.h"
 #include "power_save_timer.h"
 #include "press_to_talk_mcp_tool.h"
+#include "workbench_page.h"
 
+#include <atomic>
 #include <esp_log.h>
 #include <esp_timer.h>
 #include <esp_lcd_panel_vendor.h>
@@ -76,7 +78,10 @@ private:
     PressToTalkMcpTool* press_to_talk_tool_ = nullptr;
     esp_lcd_touch_handle_t touch_handle_ = nullptr;
     i2c_master_dev_handle_t imu_dev_ = nullptr;
+    esp_lcd_panel_handle_t panel_ = nullptr;
     bool display_forced_sleep_ = false;
+    std::atomic<bool> workbench_active_{false};
+    WorkbenchSnapshot workbench_snap_;
 
     void InitializePowerSaveTimer() {
         // 10 minutes idle -> turn off LCD backlight while keeping wake word detection active (cpu_max_freq = -1).
@@ -163,21 +168,80 @@ private:
         vTaskDelete(nullptr);
     }
 
+    void SetWorkbenchActive(bool active) {
+#if CONFIG_USE_EMOTE_MESSAGE_STYLE
+        bool prev = workbench_active_.exchange(active);
+        if (prev == active) {
+            return;
+        }
+        if (active) {
+            ESP_LOGI(TAG, "Switching display -> Workbench page");
+            emote::SetExternalRenderActive(true);
+            vTaskDelay(pdMS_TO_TICKS(40));
+            RenderWorkbenchNow(true);
+        } else {
+            ESP_LOGI(TAG, "Switching display -> Emote page");
+            emote::SetExternalRenderActive(false);
+            if (display_ != nullptr) {
+                static_cast<emote::EmoteDisplay*>(display_)->RefreshAll();
+            }
+        }
+#else
+        (void)active;
+#endif
+    }
+
+    void RenderWorkbenchNow(bool fetch_remote) {
+#if CONFIG_USE_EMOTE_MESSAGE_STYLE
+        if (!workbench_active_.load() || panel_ == nullptr) {
+            return;
+        }
+        auto* ch = Application::GetInstance().GetCompanionChannel();
+        if (fetch_remote && ch != nullptr) {
+            ch->FetchWorkbenchSnapshot(workbench_snap_);
+        }
+        potato_workbench::RenderState st;
+        st.online = (ch != nullptr && ch->IsChannelOnline());
+        auto* codec = GetAudioCodec();
+        st.volume = (codec != nullptr) ? codec->output_volume() : 0;
+        auto* bl = GetBacklight();
+        st.brightness = (bl != nullptr) ? static_cast<int>(bl->brightness()) : 0;
+        st.snapshot = workbench_snap_;
+        potato_workbench::Render(panel_, st);
+#else
+        (void)fetch_remote;
+#endif
+    }
+
     void SensorsTaskLoop() {
         constexpr int kPollMs = 40;
-        constexpr int kImuEveryTicks = 5;       // 200ms
-        constexpr int kPostureDebounce = 4;     // 800ms stable
+        constexpr int kImuEveryTicks = 2;       // 80ms (responsive for shake & posture)
+        constexpr int kPostureDebounce = 10;    // 800ms stable
+        constexpr int kShakeDeltaMg = 1400;     // |dx|+|dy|+|dz| threshold per 80ms sample
+        constexpr int64_t kShakeWindowMs = 500;
+        constexpr int64_t kShakeCooldownMs = 2500;
         constexpr int kPokeTaps = 3;
         constexpr int64_t kTapGapMs = 400;
         constexpr int64_t kLongPressMs = 700;
         constexpr int kStrokePx = 24;
+        constexpr int kSwipePx = 55;
+        constexpr int64_t kWorkbenchRenderMs = 1000;
+        constexpr int64_t kWorkbenchFetchMs = 5000;
 
         int tick = 0;
         bool face_down = false;
         int posture_streak = 0;
+        bool has_prev_imu = false;
+        int prev_x = 0, prev_y = 0, prev_z = 0;
+        int shake_hits = 0;
+        int64_t shake_window_start_ms = 0;
+        int64_t last_shake_ms = 0;
+
+        int64_t last_wb_render_ms = 0;
+        int64_t last_wb_fetch_ms = 0;
 
         bool touching = false;
-        int start_x = 0, start_y = 0, last_x = 0;
+        int start_x = 0, start_y = 0, last_x = 0, curr_x = 0, curr_y = 0;
         int64_t down_ms = 0;
         bool moved = false;
         bool long_press_fired = false;
@@ -196,7 +260,13 @@ private:
             vTaskDelay(pdMS_TO_TICKS(kPollMs));
             int64_t now_ms = esp_timer_get_time() / 1000;
 
-            // 1. QMI8658 face-down posture check (200ms)
+            // Auto-exit workbench page when voice interaction or notification starts.
+            if (workbench_active_.load() &&
+                Application::GetInstance().GetDeviceState() != kDeviceStateIdle) {
+                SetWorkbenchActive(false);
+            }
+
+            // 1. QMI8658 posture + shake check (80ms)
             if (imu_dev_ != nullptr && (++tick % kImuEveryTicks == 0)) {
                 int x = 0, y = 0, z = 0;
                 if (ReadImuAccelMg(x, y, z)) {
@@ -213,6 +283,9 @@ private:
                                 touching = false;
                                 taps = 0;
                                 tap_deadline_ms = 0;
+                                if (workbench_active_.load()) {
+                                    SetWorkbenchActive(false);
+                                }
                             }
                             bool next_state = face_down;
                             Application::GetInstance().Schedule([next_state]() {
@@ -221,6 +294,46 @@ private:
                         }
                     } else {
                         posture_streak = 0;
+                    }
+
+                    // Shake detection (suppressed while face-down)
+                    if (has_prev_imu && !face_down) {
+                        int delta = std::abs(x - prev_x) + std::abs(y - prev_y) + std::abs(z - prev_z);
+                        if (delta >= kShakeDeltaMg) {
+                            if (shake_hits == 0 || (now_ms - shake_window_start_ms > kShakeWindowMs)) {
+                                shake_hits = 1;
+                                shake_window_start_ms = now_ms;
+                            } else {
+                                ++shake_hits;
+                            }
+                            if (shake_hits >= 2 && (now_ms - last_shake_ms >= kShakeCooldownMs)) {
+                                shake_hits = 0;
+                                last_shake_ms = now_ms;
+                                ESP_LOGI(TAG, "Shake detected (delta=%d mg)", delta);
+                                if (workbench_active_.load()) {
+                                    SetWorkbenchActive(false);
+                                }
+                                emit_touch("shake");
+                            }
+                        } else if (shake_hits > 0 && (now_ms - shake_window_start_ms > kShakeWindowMs)) {
+                            shake_hits = 0;
+                        }
+                    }
+                    prev_x = x;
+                    prev_y = y;
+                    prev_z = z;
+                    has_prev_imu = true;
+                }
+            }
+
+            // Periodic workbench refresh while active and not face-down.
+            if (workbench_active_.load() && !face_down) {
+                bool need_fetch = (now_ms - last_wb_fetch_ms >= kWorkbenchFetchMs);
+                if (need_fetch || (now_ms - last_wb_render_ms >= kWorkbenchRenderMs)) {
+                    RenderWorkbenchNow(need_fetch);
+                    last_wb_render_ms = now_ms;
+                    if (need_fetch) {
+                        last_wb_fetch_ms = now_ms;
                     }
                 }
             }
@@ -243,8 +356,8 @@ private:
 
             if (pressed && !touching) {
                 touching = true;
-                start_x = last_x = px;
-                start_y = py;
+                start_x = last_x = curr_x = px;
+                start_y = curr_y = py;
                 down_ms = now_ms;
                 moved = false;
                 long_press_fired = false;
@@ -253,6 +366,8 @@ private:
                 tap_deadline_ms = 0;
             } else if (pressed && touching) {
                 int dx = px - last_x;
+                curr_x = px;
+                curr_y = py;
                 int total_dx = std::abs(px - start_x);
                 int total_dy = std::abs(py - start_y);
                 if (!moved && (total_dx >= kStrokePx || total_dy >= kStrokePx)) {
@@ -262,7 +377,9 @@ private:
                 if (!moved && !long_press_fired && (now_ms - down_ms >= kLongPressMs)) {
                     long_press_fired = true;
                     taps = 0;
-                    emit_touch("long_press");
+                    if (!workbench_active_.load()) {
+                        emit_touch("long_press");
+                    }
                 }
                 if (moved) {
                     if (dx * direction > 0) {
@@ -275,13 +392,24 @@ private:
                         last_x = px;
                         if (turns >= 2) {
                             turns = 0;
-                            emit_touch("pet");
+                            if (!workbench_active_.load()) {
+                                emit_touch("pet");
+                            }
                         }
                     }
                 }
             } else if (!pressed && touching) {
                 touching = false;
-                if (!moved && !long_press_fired) {
+                int swipe_dx = std::abs(curr_x - start_x);
+                int swipe_dy = std::abs(curr_y - start_y);
+                if (moved && !long_press_fired && turns == 0 &&
+                    swipe_dx >= kSwipePx && swipe_dx > swipe_dy * 2) {
+                    WakeUpDisplay();
+                    bool next_wb = !workbench_active_.load();
+                    SetWorkbenchActive(next_wb);
+                    last_wb_render_ms = now_ms;
+                    last_wb_fetch_ms = now_ms;
+                } else if (!moved && !long_press_fired && !workbench_active_.load()) {
                     ++taps;
                     if (taps >= kPokeTaps) {
                         taps = 0;
@@ -294,7 +422,9 @@ private:
             } else if (!pressed && taps > 0 && tap_deadline_ms > 0 && now_ms >= tap_deadline_ms) {
                 taps = 0;
                 tap_deadline_ms = 0;
-                emit_touch("tap");
+                if (!workbench_active_.load()) {
+                    emit_touch("tap");
+                }
             }
         }
     }
@@ -303,7 +433,7 @@ private:
         if (imu_dev_ == nullptr && touch_handle_ == nullptr) {
             return;
         }
-        xTaskCreate(SensorsTaskEntry, "companion_sns", 3072, this, 2, nullptr);
+        xTaskCreate(SensorsTaskEntry, "companion_sns", 6144, this, 2, nullptr);
     }
 
     void InitializeI2c() {
@@ -340,6 +470,9 @@ private:
     void InitializeButtons() {
         boot_button_.OnClick([this]() {
             WakeUpDisplay();
+            if (workbench_active_.load()) {
+                SetWorkbenchActive(false);
+            }
             auto& app = Application::GetInstance();
             // During startup (before connected), pressing BOOT button enters Wi-Fi config mode without reboot
             if (app.GetDeviceState() == kDeviceStateStarting) {
@@ -405,6 +538,7 @@ private:
         esp_lcd_panel_swap_xy(panel, DISPLAY_SWAP_XY);
         esp_lcd_panel_mirror(panel, DISPLAY_MIRROR_X, DISPLAY_MIRROR_Y);
         esp_lcd_panel_disp_on_off(panel, true);
+        panel_ = panel;
 
 #if CONFIG_USE_EMOTE_MESSAGE_STYLE
         display_ = new emote::EmoteDisplay(panel, panel_io, DISPLAY_WIDTH, DISPLAY_HEIGHT);
