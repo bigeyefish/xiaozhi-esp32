@@ -12,12 +12,16 @@
 #include "press_to_talk_mcp_tool.h"
 
 #include <esp_log.h>
+#include <esp_timer.h>
 #include <esp_lcd_panel_vendor.h>
 #include <driver/i2c_master.h>
 #include <driver/spi_common.h>
 #include <esp_lcd_touch_ft5x06.h>
 #include <esp_lvgl_port.h>
 #include <lvgl.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
+#include <cstdlib>
 
 #define TAG "LichuangDevBoard"
 
@@ -70,6 +74,9 @@ private:
     Esp32Camera* camera_;
     PowerSaveTimer* power_save_timer_ = nullptr;
     PressToTalkMcpTool* press_to_talk_tool_ = nullptr;
+    esp_lcd_touch_handle_t touch_handle_ = nullptr;
+    i2c_master_dev_handle_t imu_dev_ = nullptr;
+    bool display_forced_sleep_ = false;
 
     void InitializePowerSaveTimer() {
         // 10 minutes idle -> turn off LCD backlight while keeping wake word detection active (cpu_max_freq = -1).
@@ -79,10 +86,224 @@ private:
             GetBacklight()->SetBrightness(0);
         });
         power_save_timer_->OnExitSleepMode([this]() {
+            if (display_forced_sleep_) {
+                return;
+            }
             GetDisplay()->SetPowerSaveMode(false);
             GetBacklight()->RestoreBrightness();
         });
         power_save_timer_->SetEnabled(true);
+    }
+
+    esp_err_t ImuRead(uint8_t reg, uint8_t* data, size_t len) {
+        return i2c_master_transmit_receive(imu_dev_, &reg, 1, data, len, 50);
+    }
+
+    esp_err_t ImuWrite(uint8_t reg, uint8_t val) {
+        const uint8_t buf[] = {reg, val};
+        return i2c_master_transmit(imu_dev_, buf, sizeof(buf), 50);
+    }
+
+    bool ReadImuAccelMg(int& x_mg, int& y_mg, int& z_mg) {
+        if (imu_dev_ == nullptr) {
+            return false;
+        }
+        uint8_t raw[6] = {};
+        if (ImuRead(0x35, raw, sizeof(raw)) != ESP_OK) {
+            return false;
+        }
+        auto decode = [](const uint8_t* p) -> int16_t {
+            return static_cast<int16_t>(static_cast<uint16_t>(p[0]) |
+                                        (static_cast<uint16_t>(p[1]) << 8));
+        };
+        // +/-8g range -> 4096 LSB/g
+        x_mg = static_cast<int>(decode(raw)) * 1000 / 4096;
+        y_mg = static_cast<int>(decode(raw + 2)) * 1000 / 4096;
+        z_mg = static_cast<int>(decode(raw + 4)) * 1000 / 4096;
+        return true;
+    }
+
+    void InitializeImu() {
+        for (uint8_t addr : {uint8_t{0x6A}, uint8_t{0x6B}}) {
+            if (i2c_master_probe(i2c_bus_, addr, 50) != ESP_OK) {
+                continue;
+            }
+            i2c_device_config_t cfg = {};
+            cfg.device_address = addr;
+            cfg.scl_speed_hz = 400000;
+            if (i2c_master_bus_add_device(i2c_bus_, &cfg, &imu_dev_) != ESP_OK) {
+                imu_dev_ = nullptr;
+                continue;
+            }
+            uint8_t who_am_i = 0;
+            if (ImuRead(0x00, &who_am_i, 1) == ESP_OK && who_am_i == 0x05) {
+                // QMI8658: auto-increment, +/-8g @ 250Hz, accel enabled
+                if (ImuWrite(0x02, 0x60) == ESP_OK &&
+                    ImuWrite(0x03, 0x25) == ESP_OK &&
+                    ImuWrite(0x08, 0x01) == ESP_OK) {
+                    vTaskDelay(pdMS_TO_TICKS(20));
+                    int x = 0, y = 0, z = 0;
+                    if (ReadImuAccelMg(x, y, z)) {
+                        ESP_LOGI(TAG, "QMI8658 initialized at 0x%02X (accel x=%d y=%d z=%d mg)",
+                                 addr, x, y, z);
+                    } else {
+                        ESP_LOGI(TAG, "QMI8658 initialized at 0x%02X", addr);
+                    }
+                    return;
+                }
+            }
+            i2c_master_bus_rm_device(imu_dev_);
+            imu_dev_ = nullptr;
+        }
+        ESP_LOGW(TAG, "QMI8658 IMU not found, face-down detection disabled");
+    }
+
+    static void SensorsTaskEntry(void* arg) {
+        static_cast<LichuangDevBoard*>(arg)->SensorsTaskLoop();
+        vTaskDelete(nullptr);
+    }
+
+    void SensorsTaskLoop() {
+        constexpr int kPollMs = 40;
+        constexpr int kImuEveryTicks = 5;       // 200ms
+        constexpr int kPostureDebounce = 4;     // 800ms stable
+        constexpr int kPokeTaps = 3;
+        constexpr int64_t kTapGapMs = 400;
+        constexpr int64_t kLongPressMs = 700;
+        constexpr int kStrokePx = 24;
+
+        int tick = 0;
+        bool face_down = false;
+        int posture_streak = 0;
+
+        bool touching = false;
+        int start_x = 0, start_y = 0, last_x = 0;
+        int64_t down_ms = 0;
+        bool moved = false;
+        bool long_press_fired = false;
+        int direction = 0;
+        int turns = 0;
+        int taps = 0;
+        int64_t tap_deadline_ms = 0;
+
+        auto emit_touch = [](const char* gesture) {
+            Application::GetInstance().Schedule([gesture]() {
+                Application::GetInstance().OnTouchGesture(gesture);
+            });
+        };
+
+        while (true) {
+            vTaskDelay(pdMS_TO_TICKS(kPollMs));
+            int64_t now_ms = esp_timer_get_time() / 1000;
+
+            // 1. QMI8658 face-down posture check (200ms)
+            if (imu_dev_ != nullptr && (++tick % kImuEveryTicks == 0)) {
+                int x = 0, y = 0, z = 0;
+                if (ReadImuAccelMg(x, y, z)) {
+                    bool flat_down = (z < -750 && std::abs(x) < 400 && std::abs(y) < 400);
+                    bool clearly_up = (z > -450);
+                    bool candidate = face_down ? !clearly_up : flat_down;
+                    if (candidate != face_down) {
+                        if (++posture_streak >= kPostureDebounce) {
+                            face_down = candidate;
+                            posture_streak = 0;
+                            ESP_LOGI(TAG, "Posture -> %s (x=%d y=%d z=%d mg)",
+                                     face_down ? "face_down" : "face_up", x, y, z);
+                            if (face_down) {
+                                touching = false;
+                                taps = 0;
+                                tap_deadline_ms = 0;
+                            }
+                            bool next_state = face_down;
+                            Application::GetInstance().Schedule([next_state]() {
+                                Application::GetInstance().OnPostureChanged(next_state);
+                            });
+                        }
+                    } else {
+                        posture_streak = 0;
+                    }
+                }
+            }
+
+            // 2. FT5x06 touch gesture recognizer (40ms, suppressed while face-down)
+            if (touch_handle_ == nullptr || face_down) {
+                continue;
+            }
+            esp_lcd_touch_point_data_t points[2] = {};
+            uint8_t count = 0;
+            bool pressed = false;
+            int px = 0, py = 0;
+            if (esp_lcd_touch_read_data(touch_handle_) == ESP_OK &&
+                esp_lcd_touch_get_data(touch_handle_, points, &count, 2) == ESP_OK &&
+                count > 0) {
+                pressed = true;
+                px = static_cast<int>(points[0].x);
+                py = static_cast<int>(points[0].y);
+            }
+
+            if (pressed && !touching) {
+                touching = true;
+                start_x = last_x = px;
+                start_y = py;
+                down_ms = now_ms;
+                moved = false;
+                long_press_fired = false;
+                direction = 0;
+                turns = 0;
+                tap_deadline_ms = 0;
+            } else if (pressed && touching) {
+                int dx = px - last_x;
+                int total_dx = std::abs(px - start_x);
+                int total_dy = std::abs(py - start_y);
+                if (!moved && (total_dx >= kStrokePx || total_dy >= kStrokePx)) {
+                    moved = true;
+                    taps = 0;
+                }
+                if (!moved && !long_press_fired && (now_ms - down_ms >= kLongPressMs)) {
+                    long_press_fired = true;
+                    taps = 0;
+                    emit_touch("long_press");
+                }
+                if (moved) {
+                    if (dx * direction > 0) {
+                        last_x = px;
+                    } else if (std::abs(dx) >= kStrokePx) {
+                        if (direction != 0) {
+                            ++turns;
+                        }
+                        direction = (dx > 0) ? 1 : -1;
+                        last_x = px;
+                        if (turns >= 2) {
+                            turns = 0;
+                            emit_touch("pet");
+                        }
+                    }
+                }
+            } else if (!pressed && touching) {
+                touching = false;
+                if (!moved && !long_press_fired) {
+                    ++taps;
+                    if (taps >= kPokeTaps) {
+                        taps = 0;
+                        tap_deadline_ms = 0;
+                        emit_touch("poke");
+                    } else {
+                        tap_deadline_ms = now_ms + kTapGapMs;
+                    }
+                }
+            } else if (!pressed && taps > 0 && tap_deadline_ms > 0 && now_ms >= tap_deadline_ms) {
+                taps = 0;
+                tap_deadline_ms = 0;
+                emit_touch("tap");
+            }
+        }
+    }
+
+    void InitializeSensorsTask() {
+        if (imu_dev_ == nullptr && touch_handle_ == nullptr) {
+            return;
+        }
+        xTaskCreate(SensorsTaskEntry, "companion_sns", 3072, this, 2, nullptr);
     }
 
     void InitializeI2c() {
@@ -233,8 +454,9 @@ private:
             esp_lcd_panel_io_del(tp_io_handle);
             return;
         }
+        touch_handle_ = tp;
 
-        /* Add touch input (for selected screen) */
+        /* Add touch input (for selected screen when LVGL display is present) */
         const lvgl_port_touch_cfg_t touch_cfg = {
             .disp = lv_display_get_default(), 
             .handle = tp,
@@ -243,7 +465,7 @@ private:
         if(touch_cfg.disp) {
             lvgl_port_add_touch(&touch_cfg);
         } else {
-            ESP_LOGE(TAG, "Touch display is not initialized");
+            ESP_LOGI(TAG, "FT5x06 touch ready for direct gesture polling");
         }
     }
 
@@ -303,24 +525,39 @@ public:
         InitializeSpi();
         InitializeSt7789Display();
         InitializeTouch();
+        InitializeImu();
         InitializeButtons();
         InitializeCamera();
         InitializeTools();
         InitializePowerSaveTimer();
+        InitializeSensorsTask();
 
         GetBacklight()->RestoreBrightness();
     }
 
     virtual void SetPowerSaveLevel(PowerSaveLevel level) override {
         WifiBoard::SetPowerSaveLevel(level);
-        if (level != PowerSaveLevel::LOW_POWER) {
+        if (level != PowerSaveLevel::LOW_POWER && !display_forced_sleep_) {
             WakeUpDisplay();
         }
     }
 
     virtual void WakeUpDisplay() override {
+        display_forced_sleep_ = false;
         if (power_save_timer_ != nullptr) {
             power_save_timer_->WakeUp();
+        }
+        GetDisplay()->SetPowerSaveMode(false);
+        GetBacklight()->RestoreBrightness();
+    }
+
+    virtual void SetDisplaySleep(bool sleep) override {
+        display_forced_sleep_ = sleep;
+        if (sleep) {
+            GetDisplay()->SetPowerSaveMode(true);
+            GetBacklight()->SetBrightness(0);
+        } else {
+            WakeUpDisplay();
         }
     }
 

@@ -204,6 +204,54 @@ void CompanionEventChannel::OnDeviceStateChanged(bool busy) {
     }
 }
 
+void CompanionEventChannel::OnPostureChanged(bool face_down) {
+    bool should_send = false;
+    bool is_busy = false;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (face_down_ == face_down) {
+            return;
+        }
+        face_down_ = face_down;
+        is_busy = busy_;
+        should_send = online_sent_ && ws_ != nullptr && ws_->IsConnected();
+    }
+    ESP_LOGI(TAG, "Posture changed: face_down=%s", face_down ? "true" : "false");
+    if (should_send) {
+        CJsonUniquePtr data(cJSON_CreateObject());
+        if (data) {
+            cJSON_AddStringToObject(data.get(), "state", is_busy ? "busy" : "idle");
+            cJSON_AddBoolToObject(data.get(), "face_down", face_down);
+            SendEvent("posture", data.get());
+        }
+    }
+}
+
+void CompanionEventChannel::OnTouchGesture(const char* gesture) {
+    if (gesture == nullptr || gesture[0] == '\0') {
+        return;
+    }
+    bool should_send = false;
+    bool is_busy = false;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (face_down_) {
+            return;
+        }
+        is_busy = busy_;
+        should_send = online_sent_ && ws_ != nullptr && ws_->IsConnected();
+    }
+    ESP_LOGI(TAG, "Touch gesture: %s (busy=%s)", gesture, is_busy ? "true" : "false");
+    if (should_send) {
+        CJsonUniquePtr data(cJSON_CreateObject());
+        if (data) {
+            cJSON_AddStringToObject(data.get(), "state", is_busy ? "busy" : "idle");
+            cJSON_AddStringToObject(data.get(), "gesture", gesture);
+            SendEvent("touch", data.get());
+        }
+    }
+}
+
 void CompanionEventChannel::TaskEntry(void* arg) {
     auto* self = static_cast<CompanionEventChannel*>(arg);
     self->TaskLoop();
@@ -502,13 +550,16 @@ bool CompanionEventChannel::RunWebSocketSession(const std::string& token, bool& 
     // Send initial online event.
     {
         bool is_busy = false;
+        bool is_face_down = false;
         {
             std::lock_guard<std::mutex> lock(mutex_);
             is_busy = busy_;
+            is_face_down = face_down_;
         }
         CJsonUniquePtr data(cJSON_CreateObject());
         if (data) {
             cJSON_AddStringToObject(data.get(), "state", is_busy ? "busy" : "idle");
+            cJSON_AddBoolToObject(data.get(), "face_down", is_face_down);
             if (!firmware_version_.empty()) {
                 cJSON_AddStringToObject(data.get(), "firmware", firmware_version_.c_str());
             }
@@ -535,13 +586,16 @@ bool CompanionEventChannel::RunWebSocketSession(const std::string& token, bool& 
             break;
         }
         bool is_busy = false;
+        bool is_face_down = false;
         {
             std::lock_guard<std::mutex> lock(mutex_);
             is_busy = busy_;
+            is_face_down = face_down_;
         }
         CJsonUniquePtr data(cJSON_CreateObject());
         if (data) {
             cJSON_AddStringToObject(data.get(), "state", is_busy ? "busy" : "idle");
+            cJSON_AddBoolToObject(data.get(), "face_down", is_face_down);
             if (!SendEvent("heartbeat", data.get())) {
                 break;
             }

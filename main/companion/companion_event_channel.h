@@ -27,6 +27,8 @@ public:
     void OnNetworkConnected();
     void OnNetworkDisconnected();
     void OnDeviceStateChanged(bool busy);
+    void OnPostureChanged(bool face_down);
+    void OnTouchGesture(const char* gesture);
 
 private:
     static constexpr size_t kDedupCapacity = 8;
@@ -46,6 +48,7 @@ private:
     bool started_ = false;
     bool network_connected_ = false;
     bool busy_ = false;
+    bool face_down_ = false;
     bool ready_received_ = false;
     bool online_sent_ = false;
     int heartbeat_seconds_ = 30;

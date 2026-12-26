@@ -396,6 +396,7 @@ void Application::HandleActivationDoneEvent() {
 
     if (!companion_channel_) {
         companion_channel_ = std::make_unique<CompanionEventChannel>();
+        companion_channel_->OnPostureChanged(face_down_);
         companion_channel_->Start();
     }
     companion_channel_->OnNetworkConnected();
@@ -1295,7 +1296,9 @@ void Application::StartCompanionNotification(
         return;
     }
     auto& board = Board::GetInstance();
-    board.WakeUpDisplay();
+    if (!face_down_) {
+        board.WakeUpDisplay();
+    }
     if (!emotion.empty()) {
         board.GetDisplay()->SetEmotion(emotion.c_str());
     }
@@ -1308,13 +1311,60 @@ bool Application::ShowCompanionNotice(const std::string& text, const std::string
         return false;
     }
     auto& board = Board::GetInstance();
-    board.WakeUpDisplay();
+    if (!face_down_) {
+        board.WakeUpDisplay();
+    }
     auto display = board.GetDisplay();
     if (!emotion.empty()) {
         display->SetEmotion(emotion.c_str());
     }
     display->ShowNotification(text.c_str());
     return true;
+}
+
+void Application::OnPostureChanged(bool face_down) {
+    if (face_down_ == face_down) {
+        return;
+    }
+    face_down_ = face_down;
+    auto& board = Board::GetInstance();
+    if (face_down) {
+        board.SetDisplaySleep(true);
+        if (GetDeviceState() == kDeviceStateNotifying) {
+            StopNotification();
+        }
+    } else {
+        board.WakeUpDisplay();
+        if (GetDeviceState() == kDeviceStateIdle) {
+            board.GetDisplay()->SetEmotion("happy");
+        }
+    }
+    if (companion_channel_) {
+        companion_channel_->OnPostureChanged(face_down);
+    }
+}
+
+void Application::OnTouchGesture(const char* gesture) {
+    if (face_down_ || gesture == nullptr || gesture[0] == '\0') {
+        return;
+    }
+    auto& board = Board::GetInstance();
+    board.WakeUpDisplay();
+    if (GetDeviceState() == kDeviceStateIdle) {
+        auto display = board.GetDisplay();
+        if (std::strcmp(gesture, "poke") == 0) {
+            display->SetEmotion("angry");
+        } else if (std::strcmp(gesture, "pet") == 0) {
+            display->SetEmotion("happy");
+        } else if (std::strcmp(gesture, "long_press") == 0) {
+            display->SetEmotion("sleepy");
+        } else if (std::strcmp(gesture, "tap") == 0) {
+            display->SetEmotion("surprised");
+        }
+    }
+    if (companion_channel_) {
+        companion_channel_->OnTouchGesture(gesture);
+    }
 }
 
 void Application::StartNotification(std::string audio_url, std::vector<NotifySubtitle> subtitles) {

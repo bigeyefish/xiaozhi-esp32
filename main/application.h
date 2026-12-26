@@ -125,6 +125,8 @@ public:
                                     std::string emotion,
                                     std::function<void(const char* result)> receipt_callback);
     bool ShowCompanionNotice(const std::string& text, const std::string& emotion);
+    void OnPostureChanged(bool face_down);
+    void OnTouchGesture(const char* gesture);
     
     /**
      * Reset protocol resources (thread-safe)
@@ -153,6 +155,7 @@ private:
     uint32_t notification_playback_id_ = 0;
     std::function<void(const char* result)> notification_receipt_callback_;
     std::unique_ptr<CompanionEventChannel> companion_channel_;
+    bool face_down_ = false;
     std::unique_ptr<Ota> ota_;
 
     std::function<void(const std::string&)> mcp_broadcast_callback_;
