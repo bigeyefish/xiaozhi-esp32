@@ -6,6 +6,19 @@ config OTA_URL
     help
         The application will access this URL to check for new firmwares and server address.
 
+config POTATO_COMPANION_URL
+    string "Potato Companion Event Channel Base URL"
+    default ""
+    help
+        Base HTTP(S) URL of potato-agent serve Companion Event Channel (e.g. http://192.168.15.16:8766).
+        Leave empty to disable the Companion Event Channel.
+
+config POTATO_COMPANION_NAME
+    string "Potato Companion Display Name"
+    default "桌面土豆"
+    help
+        Device name sent during Companion Event Channel pairing.
+
 choice
     prompt "Flash Assets"
     default FLASH_DEFAULT_ASSETS if !USE_EMOTE_MESSAGE_STYLE

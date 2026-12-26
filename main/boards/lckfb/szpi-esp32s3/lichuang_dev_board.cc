@@ -8,6 +8,7 @@
 #include "i2c_device.h"
 #include "esp32_camera.h"
 #include "mcp_server.h"
+#include "power_save_timer.h"
 #include "press_to_talk_mcp_tool.h"
 
 #include <esp_log.h>
@@ -67,7 +68,22 @@ private:
     Display* display_;
     Pca9557* pca9557_;
     Esp32Camera* camera_;
+    PowerSaveTimer* power_save_timer_ = nullptr;
     PressToTalkMcpTool* press_to_talk_tool_ = nullptr;
+
+    void InitializePowerSaveTimer() {
+        // 10 minutes idle -> turn off LCD backlight while keeping wake word detection active (cpu_max_freq = -1).
+        power_save_timer_ = new PowerSaveTimer(-1, 600, -1);
+        power_save_timer_->OnEnterSleepMode([this]() {
+            GetDisplay()->SetPowerSaveMode(true);
+            GetBacklight()->SetBrightness(0);
+        });
+        power_save_timer_->OnExitSleepMode([this]() {
+            GetDisplay()->SetPowerSaveMode(false);
+            GetBacklight()->RestoreBrightness();
+        });
+        power_save_timer_->SetEnabled(true);
+    }
 
     void InitializeI2c() {
         // Initialize I2C peripheral
@@ -102,6 +118,7 @@ private:
 
     void InitializeButtons() {
         boot_button_.OnClick([this]() {
+            WakeUpDisplay();
             auto& app = Application::GetInstance();
             // During startup (before connected), pressing BOOT button enters Wi-Fi config mode without reboot
             if (app.GetDeviceState() == kDeviceStateStarting) {
@@ -115,6 +132,7 @@ private:
         });
 
         boot_button_.OnPressDown([this]() {
+            WakeUpDisplay();
             if (press_to_talk_tool_ && press_to_talk_tool_->IsPressToTalkEnabled()) {
                 Application::GetInstance().StartListening();
             }
@@ -288,8 +306,22 @@ public:
         InitializeButtons();
         InitializeCamera();
         InitializeTools();
+        InitializePowerSaveTimer();
 
         GetBacklight()->RestoreBrightness();
+    }
+
+    virtual void SetPowerSaveLevel(PowerSaveLevel level) override {
+        WifiBoard::SetPowerSaveLevel(level);
+        if (level != PowerSaveLevel::LOW_POWER) {
+            WakeUpDisplay();
+        }
+    }
+
+    virtual void WakeUpDisplay() override {
+        if (power_save_timer_ != nullptr) {
+            power_save_timer_->WakeUp();
+        }
     }
 
     virtual AudioCodec* GetAudioCodec() override {

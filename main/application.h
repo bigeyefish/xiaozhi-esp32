@@ -19,6 +19,7 @@
 #include "audio_service.h"
 #include "device_state.h"
 #include "device_state_machine.h"
+#include "companion/companion_event_channel.h"
 #include "notify/notify_player.h"
 
 // Main event bits
@@ -120,6 +121,10 @@ public:
     AecMode GetAecMode() const { return aec_mode_; }
     void PlaySound(const std::string_view& sound);
     AudioService& GetAudioService() { return audio_service_; }
+    void StartCompanionNotification(std::string audio_url, std::vector<NotifySubtitle> subtitles,
+                                    std::string emotion,
+                                    std::function<void(const char* result)> receipt_callback);
+    bool ShowCompanionNotice(const std::string& text, const std::string& emotion);
     
     /**
      * Reset protocol resources (thread-safe)
@@ -146,6 +151,8 @@ private:
     AudioService audio_service_;
     NotifyPlayer notify_player_;
     uint32_t notification_playback_id_ = 0;
+    std::function<void(const char* result)> notification_receipt_callback_;
+    std::unique_ptr<CompanionEventChannel> companion_channel_;
     std::unique_ptr<Ota> ota_;
 
     std::function<void(const std::string&)> mcp_broadcast_callback_;

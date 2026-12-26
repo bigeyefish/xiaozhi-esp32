@@ -49,6 +49,7 @@ Application::Application() : notify_player_(audio_service_) {
 }
 
 Application::~Application() {
+    companion_channel_.reset();
     notify_player_.Stop();
     if (clock_timer_handle_ != nullptr) {
         esp_timer_stop(clock_timer_handle_);
@@ -340,9 +341,15 @@ void Application::HandleNetworkConnectedEvent() {
     // Update the status bar immediately to show the network state
     auto display = Board::GetInstance().GetDisplay();
     display->UpdateStatusBar(true);
+    if (companion_channel_) {
+        companion_channel_->OnNetworkConnected();
+    }
 }
 
 void Application::HandleNetworkDisconnectedEvent() {
+    if (companion_channel_) {
+        companion_channel_->OnNetworkDisconnected();
+    }
     // Close current conversation when network disconnected
     auto state = GetDeviceState();
     if (state == kDeviceStateNotifying) {
@@ -386,6 +393,12 @@ void Application::HandleActivationDoneEvent() {
     ota_.reset();
     auto& board = Board::GetInstance();
     board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
+
+    if (!companion_channel_) {
+        companion_channel_ = std::make_unique<CompanionEventChannel>();
+        companion_channel_->Start();
+    }
+    companion_channel_->OnNetworkConnected();
 
     if (!has_error) {
         Schedule([this]() {
@@ -1156,6 +1169,10 @@ void Application::HandleStateChangedEvent() {
             // Do nothing
             break;
     }
+
+    if (companion_channel_) {
+        companion_channel_->OnDeviceStateChanged(new_state != kDeviceStateIdle);
+    }
 }
 
 void Application::ShowStartupWakeWordHint() {
@@ -1268,9 +1285,46 @@ void Application::ConfigureWakeWordForListening() {
 #endif
 }
 
+void Application::StartCompanionNotification(
+    std::string audio_url, std::vector<NotifySubtitle> subtitles, std::string emotion,
+    std::function<void(const char* result)> receipt_callback) {
+    if (GetDeviceState() != kDeviceStateIdle || notify_player_.IsBusy()) {
+        if (receipt_callback) {
+            receipt_callback("busy");
+        }
+        return;
+    }
+    auto& board = Board::GetInstance();
+    board.WakeUpDisplay();
+    if (!emotion.empty()) {
+        board.GetDisplay()->SetEmotion(emotion.c_str());
+    }
+    notification_receipt_callback_ = std::move(receipt_callback);
+    StartNotification(std::move(audio_url), std::move(subtitles));
+}
+
+bool Application::ShowCompanionNotice(const std::string& text, const std::string& emotion) {
+    if (GetDeviceState() != kDeviceStateIdle || notify_player_.IsBusy()) {
+        return false;
+    }
+    auto& board = Board::GetInstance();
+    board.WakeUpDisplay();
+    auto display = board.GetDisplay();
+    if (!emotion.empty()) {
+        display->SetEmotion(emotion.c_str());
+    }
+    display->ShowNotification(text.c_str());
+    return true;
+}
+
 void Application::StartNotification(std::string audio_url, std::vector<NotifySubtitle> subtitles) {
     if (GetDeviceState() != kDeviceStateIdle || notify_player_.IsBusy()) {
         ESP_LOGW(TAG, "Ignoring notify message while device is busy");
+        auto cb = std::move(notification_receipt_callback_);
+        notification_receipt_callback_ = nullptr;
+        if (cb) {
+            cb("busy");
+        }
         return;
     }
 
@@ -1285,6 +1339,11 @@ void Application::StartNotification(std::string audio_url, std::vector<NotifySub
 
     if (!SetDeviceState(kDeviceStateNotifying)) {
         board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
+        auto cb = std::move(notification_receipt_callback_);
+        notification_receipt_callback_ = nullptr;
+        if (cb) {
+            cb("busy");
+        }
         return;
     }
 
@@ -1310,11 +1369,18 @@ void Application::StartNotification(std::string audio_url, std::vector<NotifySub
 
     if (!started) {
         ESP_LOGE(TAG, "Failed to start notification playback");
+        auto cb = std::move(notification_receipt_callback_);
+        notification_receipt_callback_ = nullptr;
         StopNotification();
+        if (cb) {
+            cb("failed");
+        }
     }
 }
 
 void Application::StopNotification() {
+    auto interrupted_cb = std::move(notification_receipt_callback_);
+    notification_receipt_callback_ = nullptr;
     notify_player_.Stop();
     audio_service_.ResetDecoder();
     auto& board = Board::GetInstance();
@@ -1322,6 +1388,9 @@ void Application::StopNotification() {
     board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
     if (GetDeviceState() == kDeviceStateNotifying) {
         SetDeviceState(kDeviceStateIdle);
+    }
+    if (interrupted_cb) {
+        interrupted_cb("interrupted");
     }
 }
 
@@ -1331,7 +1400,12 @@ void Application::HandleNotificationFinished(uint32_t playback_id, bool success)
     }
     ESP_LOGI(TAG, "Notification playback %lu %s", static_cast<unsigned long>(playback_id),
              success ? "completed" : "failed");
+    auto finished_cb = std::move(notification_receipt_callback_);
+    notification_receipt_callback_ = nullptr;
     StopNotification();
+    if (finished_cb) {
+        finished_cb(success ? "completed" : "failed");
+    }
 }
 
 void Application::Schedule(std::function<void()>&& callback) {
