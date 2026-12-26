@@ -292,6 +292,7 @@ void McpServer::AddCommonTools() {
                     return false;
                 });
     }
+#endif
 
     auto camera = board.GetCamera();
     if (camera) {
@@ -324,7 +325,6 @@ void McpServer::AddCommonTools() {
                     return std::move(*result);
                 });
     }
-#endif
 
     if (McpTools::HasTavilyApiKey()) {
         SetTavilyToolEnabled(*this, true);

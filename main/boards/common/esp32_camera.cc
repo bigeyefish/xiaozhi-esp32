@@ -125,6 +125,7 @@ bool Esp32Camera::Capture() {
             memcpy(encode_buf_, current_fb_->buf, data_size);
         }
 
+#ifdef HAVE_LVGL
         // Allocate separate buffer for preview display
         uint8_t* preview_data =
             (uint8_t*)heap_caps_malloc(data_size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
@@ -139,6 +140,7 @@ bool Esp32Camera::Capture() {
                 heap_caps_free(preview_data);
             }
         }
+#endif
     } else if (current_fb_->format == PIXFORMAT_JPEG) {
         // JPEG format preview usually requires decoding, skip preview display for now, just log
         ESP_LOGW(TAG, "JPEG capture success, len=%zu, but not supported for preview",
