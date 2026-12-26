@@ -246,8 +246,8 @@ inline void Render(esp_lcd_panel_handle_t panel, const RenderState& st) {
     }
 
     // Format local clock from PC-synced epoch_ms + elapsed uptime.
-    char time_buf[16] = "--:--:--";
-    char date_buf[24] = "SYNCING CLOCK...";
+    char time_buf[32] = "--:--:--";
+    char date_buf[48] = "SYNCING CLOCK...";
     if (st.snapshot.valid && st.snapshot.epoch_ms > 0) {
         int64_t now_uptime = esp_timer_get_time() / 1000;
         int64_t delta_ms = std::max<int64_t>(0, now_uptime - st.snapshot.fetched_uptime_ms);
@@ -257,16 +257,21 @@ inline void Render(esp_lcd_panel_handle_t panel, const RenderState& st) {
         struct tm tm_val = {};
         gmtime_r(&local_sec, &tm_val);
         static constexpr const char* kWdays[7] = {"SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"};
-        std::snprintf(time_buf, sizeof(time_buf), "%02d:%02d:%02d",
-                      tm_val.tm_hour, tm_val.tm_min, tm_val.tm_sec);
-        std::snprintf(date_buf, sizeof(date_buf), "%04d-%02d-%02d  %s",
-                      tm_val.tm_year + 1900, tm_val.tm_mon + 1, tm_val.tm_mday,
-                      kWdays[tm_val.tm_wday % 7]);
+        unsigned hr = static_cast<unsigned>(tm_val.tm_hour) % 24U;
+        unsigned mn = static_cast<unsigned>(tm_val.tm_min) % 60U;
+        unsigned sc = static_cast<unsigned>(tm_val.tm_sec) % 60U;
+        unsigned yr = static_cast<unsigned>(tm_val.tm_year + 1900) % 10000U;
+        unsigned mo = static_cast<unsigned>(tm_val.tm_mon + 1) % 100U;
+        unsigned dy = static_cast<unsigned>(tm_val.tm_mday) % 100U;
+        std::snprintf(time_buf, sizeof(time_buf), "%02u:%02u:%02u", hr, mn, sc);
+        std::snprintf(date_buf, sizeof(date_buf), "%04u-%02u-%02u  %s",
+                      yr, mo, dy, kWdays[static_cast<unsigned>(tm_val.tm_wday) % 7U]);
     }
 
-    char jobs_line[48];
+    char jobs_line[64];
     std::snprintf(jobs_line, sizeof(jobs_line), "ACTIVE: %d   APPROVAL: %d",
-                  st.snapshot.active_jobs, st.snapshot.pending_approvals);
+                  std::clamp(st.snapshot.active_jobs, 0, 999),
+                  std::clamp(st.snapshot.pending_approvals, 0, 999));
 
     std::string focus_line = "ALL CLEAR - IDLE";
     if (!st.snapshot.focus_label.empty()) {
